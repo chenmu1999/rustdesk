@@ -1501,7 +1501,9 @@ class ScreenAdjustor {
   }
 
   Future<Rect?> _getAdjustedWindowFrame(Size mediaSize,
-      {bool forMenu = false}) async {
+      {bool forMenu = false,
+      bool clampToWorkArea = false,
+      Size? contentSize}) async {
     final screen = _screen;
     if (screen != null) {
       // Windows window frames use physical pixels while Flutter view sizes are
@@ -1556,16 +1558,12 @@ class ScreenAdjustor {
         horizontalEdges = CanvasModel.leftToEdge + CanvasModel.rightToEdge;
         verticalEdges = CanvasModel.topToEdge + CanvasModel.bottomToEdge;
       }
-      final width = (canvasModel.getDisplayWidth() * canvasModel.scale +
-                  horizontalEdges) *
-              scale +
-          magicWidth;
-      final height =
-          (canvasModel.getDisplayHeight() * canvasModel.scale + verticalEdges) *
-                  scale +
-              magicHeight;
-      double left = wndRect.left + (wndRect.width - width) / 2;
-      double top = wndRect.top + (wndRect.height - height) / 2;
+      final contentWidth = contentSize?.width ??
+          canvasModel.getDisplayWidth() * canvasModel.scale;
+      final contentHeight = contentSize?.height ??
+          canvasModel.getDisplayHeight() * canvasModel.scale;
+      final width = (contentWidth + horizontalEdges) * scale + magicWidth;
+      final height = (contentHeight + verticalEdges) * scale + magicHeight;
 
       final frameRect = await _getEffectiveScreenFrame(
         screen: screen,
@@ -1598,26 +1596,40 @@ class ScreenAdjustor {
       if (width < 300 || height < 300) {
         return null;
       }
-      // The remote size may change after the menu is built. Reject targets
-      // that exceed the available area.
+      var targetWidth = width;
+      var targetHeight = height;
       final exceedsScreen =
           width > availableSize.width || height > availableSize.height;
       if (exceedsScreen) {
-        return null;
+        if (!clampToWorkArea) {
+          // The remote size may change after the menu is built. Reject targets
+          // that exceed the available area.
+          return null;
+        }
+        // Keep the window on screen when the remote resolution is larger than
+        // the local work area. The remote image stays 1:1 and can be scrolled.
+        if (targetWidth > availableSize.width) {
+          targetWidth = availableSize.width;
+        }
+        if (targetHeight > availableSize.height) {
+          targetHeight = availableSize.height;
+        }
       }
+      double left = wndRect.left + (wndRect.width - targetWidth) / 2;
+      double top = wndRect.top + (wndRect.height - targetHeight) / 2;
       if (left < frameRect.left) {
         left = frameRect.left;
       }
       if (top < frameRect.top) {
         top = frameRect.top;
       }
-      if ((left + width) > frameRect.right) {
-        left = frameRect.right - width;
+      if ((left + targetWidth) > frameRect.right) {
+        left = frameRect.right - targetWidth;
       }
-      if ((top + height) > frameRect.bottom) {
-        top = frameRect.bottom - height;
+      if ((top + targetHeight) > frameRect.bottom) {
+        top = frameRect.bottom - targetHeight;
       }
-      return Rect.fromLTWH(left, top, width, height);
+      return Rect.fromLTWH(left, top, targetWidth, targetHeight);
     }
     return null;
   }
@@ -1672,6 +1684,56 @@ class ScreenAdjustor {
       }
       stateGlobal.setMaximized(false);
     }
+  }
+
+  // Resize the local window so the remote canvas is shown 1:1, using the
+  // current remote display size converted to logical pixels. Used both by the
+  // "Match window size" toggle and automatically when the remote resolution
+  // changes. Unlike [doAdjustWindow] it never leaves fullscreen or unmaximizes:
+  // it simply does nothing unless the window is in a normal, resizable state.
+  Future<bool> matchWindowSizeToRemote() async {
+    if (isWeb || isFullscreen) {
+      return false;
+    }
+    final maximized = await isWindowMaximized();
+    if (maximized == true ||
+        (maximized == null && stateGlobal.isMaximized.value)) {
+      return false;
+    }
+    final views = WidgetsBinding.instance.platformDispatcher.views;
+    if (views.isEmpty) {
+      return false;
+    }
+    final view = views.first;
+    if (RemoteCountState.find().value != 1) {
+      return false;
+    }
+    // Remote dimensions are physical pixels; the local window is laid out in
+    // logical pixels, so divide by the window's device pixel ratio.
+    final dpr = MediaQueryData.fromView(view).devicePixelRatio;
+    final remoteWidth = ffi.canvasModel.getDisplayWidth();
+    final remoteHeight = ffi.canvasModel.getDisplayHeight();
+    if (dpr <= 0 || remoteWidth <= 0 || remoteHeight <= 0) {
+      return false;
+    }
+    final contentSize = Size(remoteWidth / dpr, remoteHeight / dpr);
+    await updateScreen();
+    if (_screen == null) {
+      return false;
+    }
+    final mediaSize = MediaQueryData.fromView(view).size;
+    final frame = await _getAdjustedWindowFrame(mediaSize,
+        clampToWorkArea: true, contentSize: contentSize);
+    if (frame == null) {
+      return false;
+    }
+    try {
+      await WindowController.fromWindowId(windowId).setFrame(frame);
+    } catch (_) {
+      return false;
+    }
+    stateGlobal.setMaximized(false);
+    return true;
   }
 
   updateScreen() async {
@@ -1764,6 +1826,7 @@ class _DisplayMenuState extends State<_DisplayMenu> {
     final colorScheme = Theme.of(context).colorScheme;
     menuChildrenGetter(_IconSubmenuButtonState state) {
       final menuChildren = <Widget>[
+        matchWindowSizeToggle(),
         _screenAdjustor.adjustWindow(context),
         viewStyle(customPercent: _customPercent),
         scrollStyle(state, colorScheme),
@@ -1824,6 +1887,27 @@ class _DisplayMenuState extends State<_DisplayMenu> {
       color: _ToolbarTheme.blueColor,
       hoverColor: _ToolbarTheme.hoverBlueColor,
       menuChildrenGetter: menuChildrenGetter,
+    );
+  }
+
+  Widget matchWindowSizeToggle() {
+    if (isWeb) return Offstage();
+    final enabled = mainGetLocalBoolOptionSync(kOptionMatchWindowSizeToRemote);
+    return CkbMenuButton(
+      value: enabled,
+      onChanged: (value) async {
+        if (value == null) return;
+        await mainSetLocalBoolOption(kOptionMatchWindowSizeToRemote, value);
+        // Apply immediately so the toggle has a visible effect.
+        if (value) {
+          await _screenAdjustor.matchWindowSizeToRemote();
+        }
+        if (mounted) {
+          setState(() {});
+        }
+      },
+      child: Text(translate('Match window size to remote resolution')),
+      ffi: widget.ffi,
     );
   }
 
