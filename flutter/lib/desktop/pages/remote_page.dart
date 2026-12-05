@@ -130,6 +130,9 @@ class _RemotePageState extends State<RemotePage>
   Function(bool)? _onEnterOrLeaveImage4Toolbar;
 
   late FFI _ffi;
+  late final ScreenAdjustor _windowMatchAdjustor;
+  Timer? _windowMatchDebounce;
+  Size? _lastRemoteSize;
   Worker? _waylandKeyboardModeWorker;
   bool _waylandKeyboardModeNormalized = false;
   bool _waylandKeyboardModeNormalizing = false;
@@ -151,6 +154,12 @@ class _RemotePageState extends State<RemotePage>
   void initState() {
     super.initState();
     _ffi = FFI(widget.sessionId);
+    _windowMatchAdjustor = ScreenAdjustor(
+      id: widget.id,
+      ffi: _ffi,
+      cbExitFullscreen: () => stateGlobal.setFullscreen(false),
+    );
+    _ffi.ffiModel.addListener(_onFfiModelChanged);
     if (isMacOS) {
       // SchedulerBinding.instance.lifecycleState is null in the first connection in a new window.
       _macOSLifecycleState = SchedulerBinding.instance.lifecycleState;
@@ -238,6 +247,25 @@ class _RemotePageState extends State<RemotePage>
     if (_ffi.ffiModel.pi.isSet.value) {
       unawaited(_normalizeWaylandKeyboardModeIfNeeded());
     }
+  }
+
+  void _onFfiModelChanged() {
+    final rect = _ffi.ffiModel.rect;
+    if (rect == null) return;
+    final remoteSize = Size(rect.width, rect.height);
+    final last = _lastRemoteSize;
+    _lastRemoteSize = remoteSize;
+    // Only react to an actual remote resolution change; the first reported size
+    // seeds the baseline and is left to the saved window geometry.
+    if (last == null || last == remoteSize) return;
+    if (!mainGetLocalBoolOptionSync(kOptionMatchWindowSizeToRemote)) return;
+    // Give the display geometry and canvas view style time to settle before
+    // measuring the current window chrome and resizing.
+    _windowMatchDebounce?.cancel();
+    _windowMatchDebounce = Timer(const Duration(milliseconds: 600), () {
+      if (!mounted) return;
+      unawaited(_windowMatchAdjustor.matchWindowSizeToRemote());
+    });
   }
 
   Future<void> _normalizeWaylandKeyboardModeIfNeeded() async {
@@ -663,6 +691,9 @@ class _RemotePageState extends State<RemotePage>
       _tabStateSubscription?.cancel();
       WidgetsBinding.instance.removeObserver(this);
     }
+    _windowMatchDebounce?.cancel();
+    _windowMatchDebounce = null;
+    _ffi.ffiModel.removeListener(_onFfiModelChanged);
     super.dispose();
     debugPrint("REMOTE PAGE dispose session $sessionId ${widget.id}");
 
